@@ -72,14 +72,39 @@ class PortLinkBinarySensor(CoordinatorEntity[HoracoCoordinator], BinarySensorEnt
         p = self._port()
         if not p:
             return {}
-        return {
+
+        attrs: dict[str, Any] = {
             "status":       p.status,
             "link":         p.link,
             "speed":        p.speed,
             "duplex":       p.duplex,
             "flow_control": p.flow_control,
-            "tx_bytes":     p.tx_bytes,
-            "rx_bytes":     p.rx_bytes,
-            "tx_packets":   p.tx_packets,
-            "rx_packets":   p.rx_packets,
         }
+
+        data = self.coordinator.data
+        # Only advertise counters the firmware actually reports, and only once
+        # they have really been read — None means "not read", not zero.
+        if p.tx_packets is not None:
+            attrs["tx_packets"] = p.tx_packets
+        if p.rx_packets is not None:
+            attrs["rx_packets"] = p.rx_packets
+        if data and data.has_byte_counters:
+            if p.tx_bytes is not None:
+                attrs["tx_bytes"] = p.tx_bytes
+            if p.rx_bytes is not None:
+                attrs["rx_bytes"] = p.rx_bytes
+        if data and data.has_error_counters:
+            if p.tx_errors is not None:
+                attrs["tx_errors"] = p.tx_errors
+            if p.rx_errors is not None:
+                attrs["rx_errors"] = p.rx_errors
+        if p.tx_pps is not None:
+            attrs["tx_packets_per_second"] = round(p.tx_pps, 2)
+        if p.rx_pps is not None:
+            attrs["rx_packets_per_second"] = round(p.rx_pps, 2)
+        if p.media:
+            attrs["media"] = p.media
+        if p.speed_config:
+            attrs["speed_config"] = p.speed_config
+
+        return attrs

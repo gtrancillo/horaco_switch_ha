@@ -1,76 +1,64 @@
-"""
-Direct CGI scraper for HORACO HC-SWTGW218AS and compatible OEM switches.
+"""Direct CGI scraper for HORACO / keepLink / OEM managed switches.
 
 Ported from https://github.com/byte4geek/switch-dashboard (scraper.py)
 into async aiohttp for native Home Assistant use — no intermediate service.
 
+This module owns the HTTP conversation only; all HTML parsing lives in
+``parser.py`` so it can be unit-tested against captured fixtures.
+
 Auth flow:
-  1. MD5(username + password)  →  POST /login.cgi
-  2. Cookie jar carries the session
-  3. /info.cgi       → device info + port link/speed table
-  4. /port.cgi       → admin enabled/disabled state per port
-  5. /port.cgi?page=stats → TX/RX byte & packet counters
-  6. POST /reboot.cgi {"cmd":"reboot"} → remote reboot
+  1. ``MD5(username + password)`` → ``POST /login.cgi``, also set as the
+     ``admin`` cookie (the firmware accepts the cookie on its own afterwards)
+  2. ``GET /info.cgi``            → model, firmware, MAC, uptime (when present)
+  3. ``GET /port.cgi``            → admin state and, on some firmware, the
+                                    full port status table
+  4. ``GET /port.cgi?page=stats`` → TX/RX counters
+  5. ``GET /panel.cgi``           → copper/fibre port typing (best effort)
+  6. ``GET /fwd.cgi?page=jumboframe`` → configured maximum frame size
+  7. ``POST /reboot.cgi {"cmd":"reboot"}`` → remote reboot
+
+Steps 5 and 6 read configuration that rarely changes and are cached, so a
+steady-state poll issues three requests rather than five.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import logging
-import re
 import time
-from dataclasses import dataclass, field
-from typing import Any
 
 import aiohttp
-from bs4 import BeautifulSoup
 
+from . import parser
+from .rates import RateTracker
 from .const import (
     CGI_INFO,
+    CGI_JUMBO,
     CGI_LOGIN,
+    CGI_PANEL,
     CGI_PORT_CFG,
     CGI_PORT_STATS,
     CGI_REBOOT,
-    PORT_STATUS_DISABLED,
-    PORT_STATUS_DOWN,
-    PORT_STATUS_UP,
 )
+from .models import PortData, SwitchData
+
+# Re-exported for the entity platforms, which import them from here.
+__all__ = ["HoracoScraper", "PortData", "SwitchData"]
 
 _LOGGER = logging.getLogger(__name__)
 
 # Small inter-request delay to avoid session thrashing the uIP micro-controller
-# (same rationale as the original switch-dashboard scraper.py)
+# (same rationale as the original switch-dashboard scraper.py). The embedded
+# HTTP server drops connections outright when requests arrive back-to-back.
 _REQUEST_DELAY = 0.4
 
+# The firmware's HTTP server intermittently closes a connection with no reply.
+_MAX_ATTEMPTS = 3
 
-@dataclass
-class PortData:
-    """All data for a single physical switch port."""
-    port: str                 # "1", "2", … "9"
-    status: str               # "up" | "down" | "disable"
-    link: str                 # "Link Up" | "Link Down" | "Disabled"
-    speed: str                # "100M" | "1000M" | "10G" | "Disabled" | ""
-    duplex: str               # "Full" | "Half" | ""
-    flow_control: str         # "Enabled" | "Disabled" | ""
-    tx_bytes: int = 0
-    rx_bytes: int = 0
-    tx_packets: int = 0
-    rx_packets: int = 0
-    tx_errors: int = 0        # derived / future-use
-    rx_errors: int = 0
-
-
-@dataclass
-class SwitchData:
-    """Full snapshot of one managed switch."""
-    ip: str
-    model: str
-    mac: str
-    uptime: str
-    firmware: str
-    ports: list[PortData] = field(default_factory=list)
-    timestamp: float = field(default_factory=time.time)
-    available: bool = True
+# Slow-changing configuration (front-panel layout, jumbo-frame size) is
+# re-read every Nth poll instead of every poll. At the default 30 s interval
+# that is roughly every five minutes.
+_STATIC_REFRESH_EVERY = 10
 
 
 class HoracoScraper:
@@ -93,6 +81,17 @@ class HoracoScraper:
         )
         self._cookies: dict[str, str] = {}
         self._logged_in = False
+        # Configuration that rarely changes is cached and refreshed
+        # periodically rather than fetched on every poll, to keep the number of
+        # requests per cycle down on this firmware's fragile HTTP server.
+        self._poll_count = 0
+        self._media: dict[str, str] = {}
+        self._jumbo_frame: int | None = None
+        self._jumbo_options: list[int] = []
+        self._panel_supported = True
+        self._jumbo_supported = True
+        # Derives per-port frame rates from consecutive polls.
+        self._rates = RateTracker()
 
     # ------------------------------------------------------------------
     # Auth
@@ -104,17 +103,19 @@ class HoracoScraper:
             (self._username + self._password).encode()
         ).hexdigest()
 
-        form = aiohttp.FormData()
-        form.add_field("username", self._username)
-        form.add_field("password", self._password)
-        form.add_field("Response", md5hash)
-        form.add_field("language", "EN")
+        payload = {
+            "username": self._username,
+            "password": self._password,
+            "Response": md5hash,
+            "language": "EN",
+        }
 
         try:
             async with self._session.post(
                 f"{self._base_url}{CGI_LOGIN}",
-                data=form,
-                headers={"Referer": f"{self._base_url}/login.html"},
+                data=payload,
+                headers={"Referer": f"{self._base_url}/login.cgi"},
+                cookies={"admin": md5hash},
                 timeout=aiohttp.ClientTimeout(total=20),
                 allow_redirects=True,
             ) as resp:
@@ -130,28 +131,40 @@ class HoracoScraper:
     # HTTP helpers
     # ------------------------------------------------------------------
 
-    async def _fetch(self, path: str) -> str | None:
+    async def _fetch(self, path: str, *, retry_login: bool = True) -> str | None:
+        """GET a CGI page, retrying the firmware's intermittent empty replies."""
         if not self._logged_in:
             await self._login()
-        await asyncio.sleep(_REQUEST_DELAY)
-        try:
-            async with self._session.get(
-                f"{self._base_url}{path}",
-                headers={"Referer": f"{self._base_url}/"},
-                cookies=self._cookies,
-                timeout=aiohttp.ClientTimeout(total=20),
-                allow_redirects=True,
-            ) as resp:
-                if resp.status in (401, 403):
-                    _LOGGER.warning("[%s] Session expired, re-logging in", self.ip)
-                    self._logged_in = False
-                    await self._login()
-                    return await self._fetch(path)
-                resp.raise_for_status()
-                return await resp.text(encoding="utf-8", errors="replace")
-        except Exception as exc:
-            _LOGGER.error("[%s] Fetch %s failed: %s", self.ip, path, exc)
-            return None
+
+        last_exc: Exception | None = None
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            await asyncio.sleep(_REQUEST_DELAY)
+            try:
+                async with self._session.get(
+                    f"{self._base_url}{path}",
+                    headers={"Referer": f"{self._base_url}/"},
+                    cookies=self._cookies,
+                    timeout=aiohttp.ClientTimeout(total=20),
+                    allow_redirects=True,
+                ) as resp:
+                    if resp.status in (401, 403):
+                        if not retry_login:
+                            return None
+                        _LOGGER.debug("[%s] Session expired, re-logging in", self.ip)
+                        self._logged_in = False
+                        await self._login()
+                        return await self._fetch(path, retry_login=False)
+                    resp.raise_for_status()
+                    return await resp.text(encoding="utf-8", errors="replace")
+            except Exception as exc:  # noqa: BLE001 — retried below
+                last_exc = exc
+                _LOGGER.debug(
+                    "[%s] Fetch %s attempt %d/%d failed: %s",
+                    self.ip, path, attempt, _MAX_ATTEMPTS, exc,
+                )
+
+        _LOGGER.error("[%s] Fetch %s failed: %s", self.ip, path, last_exc)
+        return None
 
     async def _post(self, path: str, data: dict[str, str]) -> str | None:
         if not self._logged_in:
@@ -176,184 +189,117 @@ class HoracoScraper:
             return None
 
     # ------------------------------------------------------------------
-    # Parsing helpers
+    # Slow-changing configuration
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _parse_counter(val: str) -> int:
-        """Parse hex (0x…), split-64 (hi-lo), or decimal counter values."""
-        val = val.strip()
-        if val.lower().startswith("0x"):
-            try:
-                return int(val, 16)
-            except ValueError:
-                return 0
-        parts = val.split("-")
-        if len(parts) == 2:
-            try:
-                return int(parts[0]) * 4_294_967_296 + int(parts[1])
-            except ValueError:
-                return 0
-        try:
-            return int(val)
-        except ValueError:
-            return 0
+    async def _refresh_static(self, port_count: int) -> None:
+        """Refresh cached configuration that rarely changes.
 
-    @staticmethod
-    def _fmt_uptime(raw: str) -> str:
-        m = re.match(
-            r"(?:(\d+)Day)?(?:(\d+)Hour)?(?:(\d+)Minute)?(?:(\d+)Second)?", raw
+        Fetched on the first poll and every ``_STATIC_REFRESH_EVERY`` polls
+        after that, so a user changing the jumbo-frame size is picked up without
+        a restart, while a steady-state poll stays at three requests.
+        """
+        due = (
+            self._poll_count == 1
+            or self._poll_count % _STATIC_REFRESH_EVERY == 0
+            or (self._panel_supported and not self._media)
+            or (self._jumbo_supported and self._jumbo_frame is None)
         )
-        if m:
-            labels = ["d", "h", "m", "s"]
-            parts = [f"{v}{s}" for v, s in zip(m.groups(), labels) if v]
-            return " ".join(parts) if parts else raw
-        return raw
+        if not due:
+            return
+
+        if self._panel_supported and port_count:
+            panel_html = await self._fetch(CGI_PANEL)
+            if panel_html:
+                media = parser.parse_port_media(panel_html, port_count)
+                if media:
+                    self._media = media
+            elif self._poll_count > 1:
+                # Page exists but is unreadable right now; keep what we have.
+                pass
+            else:
+                self._panel_supported = False
+
+        if self._jumbo_supported:
+            jumbo_html = await self._fetch(CGI_JUMBO)
+            if jumbo_html:
+                size = parser.parse_jumbo_frame(jumbo_html)
+                options = parser.parse_jumbo_frame_options(jumbo_html)
+                if options:
+                    self._jumbo_options = options
+                if size is not None:
+                    if size != self._jumbo_frame:
+                        _LOGGER.debug(
+                            "[%s] Jumbo frame size is %d bytes (available: %s)",
+                            self.ip, size, options,
+                        )
+                    self._jumbo_frame = size
+            elif self._poll_count <= 1:
+                self._jumbo_supported = False
 
     # ------------------------------------------------------------------
     # Main scrape
     # ------------------------------------------------------------------
 
     async def scrape(self) -> SwitchData:
-        """Full telemetry scrape — mirrors _scrape_builtin() in the original."""
+        """Fetch every telemetry page and assemble a full snapshot."""
+        self._poll_count += 1
         try:
             await self._login()
         except Exception as exc:
             _LOGGER.error("[%s] Login error: %s", self.ip, exc)
-            return SwitchData(ip=self.ip, model="Unknown", mac="", uptime="", firmware="", available=False)
+            return SwitchData(
+                ip=self.ip, model="Unknown", mac="", uptime="",
+                firmware="", available=False,
+            )
 
-        info_html      = await self._fetch(CGI_INFO)
-        stats_html     = await self._fetch(CGI_PORT_STATS)
-        port_cfg_html  = await self._fetch(CGI_PORT_CFG)
+        info_html     = await self._fetch(CGI_INFO)
+        port_cfg_html = await self._fetch(CGI_PORT_CFG)
+        stats_html    = await self._fetch(CGI_PORT_STATS)
 
-        device_info: dict[str, str] = {}
-        port_admin_states: dict[str, str] = {}  # port_num → "enable"/"disable"
-        ports: list[PortData] = []
+        if info_html is None and port_cfg_html is None:
+            _LOGGER.error("[%s] No CGI page could be read", self.ip)
+            return SwitchData(
+                ip=self.ip, model="Unknown", mac="", uptime="",
+                firmware="", available=False,
+            )
 
-        # ── 1. Admin state per port from /port.cgi ─────────────────────
-        if port_cfg_html:
-            try:
-                soup = BeautifulSoup(port_cfg_html, "html.parser")
-                port_list_h3 = soup.find(
-                    lambda tag: tag.name == "h3" and "Port List" in tag.text
-                )
-                port_table = port_list_h3.find_next("table") if port_list_h3 else None
-                if not port_table:
-                    for t in soup.find_all("table"):
-                        hdrs = [th.get_text(strip=True).lower() for th in t.find_all("th")]
-                        if "port" in hdrs and "state" in hdrs:
-                            first_data = t.find("tr")
-                            nxt = first_data.find_next_sibling("tr") if first_data else None
-                            if nxt and not nxt.find("select"):
-                                port_table = t
-                                break
-                if port_table:
-                    for row in port_table.find_all("tr"):
-                        cells = row.find_all("td")
-                        if len(cells) >= 2:
-                            pname = cells[0].get_text(strip=True)
-                            state = cells[1].get_text(strip=True).lower()
-                            m = re.search(r"\d+", pname)
-                            if m:
-                                port_admin_states[m.group(0)] = state
-            except Exception as exc:
-                _LOGGER.warning("[%s] Could not parse port admin states: %s", self.ip, exc)
+        info = parser.parse_device_info(info_html or "")
+        ports = parser.parse_ports(info_html or "", port_cfg_html or "")
 
-        # ── 2. Device info + port link/speed from /info.cgi ────────────
-        if info_html:
-            soup = BeautifulSoup(info_html, "html.parser")
-            tables = soup.find_all("table")
+        if not ports:
+            _LOGGER.warning(
+                "[%s] No ports found in /info.cgi or /port.cgi — please report "
+                "this with the model name so the layout can be added",
+                self.ip,
+            )
 
-            if tables:
-                for row in tables[0].find_all("tr"):
-                    cells = row.find_all(["td", "th"])
-                    for i in range(0, len(cells) - 1, 2):
-                        label = cells[i].get_text(strip=True).rstrip(":")
-                        value = cells[i + 1].get_text(strip=True)
-                        if "Sys Uptime"        in label: device_info["uptime"]   = self._fmt_uptime(value)
-                        elif "MAC Address"     in label: device_info["mac"]      = value
-                        elif "Firmware Version" in label: device_info["firmware"] = value
-                        elif "Device Model"    in label or "Device Name" in label:
-                            device_info["model"] = value
+        caps = parser.parse_stats(stats_html or "", ports)
 
-            if len(tables) >= 2:
-                for row in tables[1].find_all("tr")[1:]:
-                    cells = row.find_all("td")
-                    if len(cells) < 4:
-                        continue
-                    pname    = cells[0].get_text(strip=True)
-                    m        = re.match(r"Port\s*(\d+)", pname)
-                    port_num = m.group(1) if m else pname
-                    admin    = port_admin_states.get(port_num, "enable")
+        # Frame rates need two samples; the first poll leaves them unset.
+        self._rates.update(ports, time.monotonic())
 
-                    if admin in ("disable", "disabled"):
-                        ports.append(PortData(
-                            port=port_num, status=PORT_STATUS_DISABLED,
-                            link="Disabled", speed="Disabled",
-                            duplex="", flow_control="",
-                        ))
-                    else:
-                        link_txt = cells[1].get_text(strip=True)
-                        ports.append(PortData(
-                            port=port_num,
-                            status=PORT_STATUS_UP if "Up" in link_txt else PORT_STATUS_DOWN,
-                            link=link_txt,
-                            speed=cells[3].get_text(strip=True),
-                            duplex=cells[2].get_text(strip=True),
-                            flow_control=cells[4].get_text(strip=True) if len(cells) > 4 else "",
-                        ))
-
-        # ── 3. TX/RX counters from /port.cgi?page=stats ────────────────
-        if stats_html and ports:
-            soup = BeautifulSoup(stats_html, "html.parser")
-            stats_table = soup.find("table")
-            if stats_table:
-                rows = stats_table.find_all("tr")
-                if rows:
-                    hdrs = [c.get_text(strip=True).lower() for c in rows[0].find_all(["td", "th"])]
-                    tx_pkt_i = rx_pkt_i = tx_b_i = rx_b_i = -1
-                    for idx, h in enumerate(hdrs):
-                        is_bytes = any(t in h for t in ["byte", "octet"])
-                        if not is_bytes and any(t in h for t in ["txgoodpkt", "txpackets", "tx packet", "txok"]):
-                            tx_pkt_i = idx
-                        elif not is_bytes and any(t in h for t in ["rxgoodpkt", "rxpackets", "rx packet", "rxok"]):
-                            rx_pkt_i = idx
-                        elif any(t in h for t in ["txbytes", "tx byte", "txgoodbytes", "tx_bytes"]):
-                            tx_b_i = idx
-                        elif any(t in h for t in ["rxbytes", "rx byte", "rxgoodbytes", "rx_bytes"]):
-                            rx_b_i = idx
-                    if tx_pkt_i == -1: tx_pkt_i = 3
-                    if rx_pkt_i == -1: rx_pkt_i = 5 if "rxgoodpkt" in hdrs else 4
-
-                    for row in rows[1:]:
-                        cells = row.find_all("td")
-                        if not cells:
-                            continue
-                        pname    = cells[0].get_text(strip=True)
-                        m        = re.match(r"Port\s*(\d+)", pname)
-                        port_num = m.group(1) if m else pname.replace("Port ", "")
-                        for p in ports:
-                            if p.port == port_num and len(cells) > max(tx_pkt_i, rx_pkt_i):
-                                p.tx_packets = self._parse_counter(cells[tx_pkt_i].get_text(strip=True))
-                                p.rx_packets = self._parse_counter(cells[rx_pkt_i].get_text(strip=True))
-                                p.tx_bytes = (
-                                    self._parse_counter(cells[tx_b_i].get_text(strip=True))
-                                    if tx_b_i != -1 and len(cells) > tx_b_i else p.tx_packets * 800
-                                )
-                                p.rx_bytes = (
-                                    self._parse_counter(cells[rx_b_i].get_text(strip=True))
-                                    if rx_b_i != -1 and len(cells) > rx_b_i else p.rx_packets * 800
-                                )
-                                break
+        await self._refresh_static(len(ports))
+        for port in ports:
+            port.media = self._media.get(port.port, "")
 
         return SwitchData(
             ip=self.ip,
-            model=device_info.get("model", "HORACO/OEM"),
-            mac=device_info.get("mac", ""),
-            uptime=device_info.get("uptime", ""),
-            firmware=device_info.get("firmware", ""),
+            model=info.get("model", "HORACO/OEM"),
+            mac=info.get("mac", ""),
+            uptime=info.get("uptime", ""),
+            firmware=info.get("firmware", ""),
+            firmware_date=info.get("firmware_date", ""),
+            hardware=info.get("hardware", ""),
+            netmask=info.get("netmask", ""),
+            gateway=info.get("gateway", ""),
+            jumbo_frame=self._jumbo_frame,
+            jumbo_frame_options=list(self._jumbo_options),
             ports=ports,
             available=True,
+            has_uptime="uptime" in info,
+            has_byte_counters=caps["has_byte_counters"],
+            has_error_counters=caps["has_error_counters"],
         )
 
     # ------------------------------------------------------------------
@@ -365,6 +311,7 @@ class HoracoScraper:
         try:
             await self._post(CGI_REBOOT, {"cmd": "reboot"})
             _LOGGER.warning("[%s] Reboot command sent", self.ip)
+            self._logged_in = False
             return True
         except Exception as exc:
             _LOGGER.error("[%s] Reboot failed: %s", self.ip, exc)
